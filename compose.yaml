@@ -1,0 +1,32 @@
+services:
+  producer:
+    build: .
+    command: ["-cluster", "producer", "-listen", ":8080", "-db", "/data/producer.db"]
+    ports: ["18080:8080"]
+    volumes: ["producer-data:/data"]
+  consumer-east:
+    build: .
+    command: ["-cluster", "consumer-east", "-listen", ":8080", "-db", "/data/consumer-east.db"]
+    ports: ["18090:8080"]
+    volumes: ["consumer-east-data:/data"]
+  consumer-west:
+    build: .
+    command: ["-cluster", "consumer-west", "-listen", ":8080", "-db", "/data/consumer-west.db"]
+    ports: ["18100:8080"]
+    volumes: ["consumer-west-data:/data"]
+  fixture-east:
+    image: golang:1.23-bookworm
+    working_dir: /src
+    command: ["go", "run", "./cmd/fixture-service", "-listen", ":18081", "-name", "catalog-east"]
+    volumes: [".:/src:ro"]
+    ports: ["18081:18081"]
+  fixture-west:
+    image: golang:1.23-bookworm
+    working_dir: /src
+    command: ["go", "run", "./cmd/fixture-service", "-listen", ":18082", "-name", "catalog-west"]
+    volumes: [".:/src:ro"]
+    ports: ["18082:18082"]
+volumes:
+  producer-data:
+  consumer-east-data:
+  consumer-west-data:
