@@ -270,6 +270,8 @@ func (s *Store) Summary(ctx context.Context) (StateSummary, error) {
 		{`SELECT COUNT(*) FROM services`, &summary.Services},
 		{`SELECT COUNT(*) FROM peers`, &summary.Peers},
 		{`SELECT COUNT(*) FROM inbox WHERE status='received'`, &summary.PendingInbox},
+		{`SELECT COUNT(*) FROM inbox`, &summary.InboxRows},
+		{`SELECT COUNT(*) FROM inbox_archive`, &summary.InboxArchiveRows},
 		{`SELECT COUNT(*) FROM imports`, &summary.Imports},
 		{`SELECT COUNT(DISTINCT endpoint_uid || ':' || instance_generation) FROM probes WHERE healthy=1 AND lease_until>?`, &summary.HealthyEndpoints},
 	}

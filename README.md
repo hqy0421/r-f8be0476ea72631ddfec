@@ -29,6 +29,9 @@ GET  /v1/outbox/{peer}
 GET  /v1/imports
 GET  /v1/imports/{namespace}/{name}
 GET  /v1/receipts
+GET  /v1/inbox/compactions/{source}
+POST /v1/inbox/compact
+POST /v1/inbox/compact/{source}
 GET  /v1/audit
 ```
 
@@ -74,6 +77,23 @@ The consumer records a `withdrawn` receipt after recalculating remaining sources
 
 Other deterministic controls are `partition-outbound`, `reject-receive`, `hold-reconcile` and `probe-timeout`. Set them with `PUT /v1/faults`. These controls change only this process and are intended for local failure validation.
 
+### Compact a million-row inbox
+
+After a long partition the inbox can accumulate far more terminal history than the restart scan and reconcile loop need. Safe compaction removes only terminal rows below the contiguous acknowledged watermark (minus an optional `retain` margin), keeps every unprojected payload, and moves digest evidence for each removed sequence into `inbox_archive` together with an immutable run record:
+
+```bash
+# Compact one source, keeping the most recent 1000 acknowledged rows live
+curl -fsS -X POST 'http://127.0.0.1:18080/v1/inbox/compact/producer?retain=1000'
+
+# Compact every source that has an inbound watermark
+curl -fsS -X POST 'http://127.0.0.1:18080/v1/inbox/compact?retain=1000'
+
+# Inspect the retained run trail (window, watermarks, row count, tree digest)
+curl -fsS http://127.0.0.1:18080/v1/inbox/compactions/producer
+```
+
+The inbound acknowledgement never moves: the run record carries `ack_before = ack_after` and a database `CHECK` constraint enforces it. Compaction refuses to cross an early unprojected record, and a redelivery of a compacted sequence is still digest-checked against the archive, so a changed payload is rejected exactly as it would have been before compaction. `/v1/state` reports both `inbox_rows` and `inbox_archive_rows`, and `/v1/audit` re-verifies archive continuity and every run's tree digest.
+
 ## Version 1 stock data
 
 Generate the original two-source fixed-import database:
@@ -84,7 +104,7 @@ go run ./cmd/legacy-fixture -db var/legacy-v1.db -cluster consumer-legacy
 go run ./cmd/servicefederator -db var/legacy-v1.db -cluster consumer-legacy -listen :18095
 ```
 
-The server upgrades the file in place to schema version 3, creates remote source records and endpoint reference rows, and retains a `legacy_migrated` receipt for each source. Opening the file with another cluster ID is rejected.
+The server upgrades the file in place to the current schema version, creates remote source records and endpoint reference rows, and retains a `legacy_migrated` receipt for each source. Opening the file with another cluster ID is rejected.
 
 ## Verification
 

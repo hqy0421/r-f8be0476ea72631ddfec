@@ -2,7 +2,9 @@ package audit
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"fmt"
 	"sort"
 	"time"
@@ -45,8 +47,8 @@ func (a *Auditor) Run(ctx context.Context) (Report, error) {
 	}
 	defer tx.Rollback()
 	checks := []func(context.Context, *sql.Tx) ([]Finding, error){
-		checkOutboxWatermarks, checkInboxWatermarks, checkImportSources, checkOrphanEndpointSources,
-		checkDecisionHeads, checkRemoteExportDigests, checkProbeOwnership, checkReceipts,
+		checkOutboxWatermarks, checkInboxWatermarks, checkInboxArchive, checkInboxCompactions, checkImportSources,
+		checkOrphanEndpointSources, checkDecisionHeads, checkRemoteExportDigests, checkProbeOwnership, checkReceipts,
 	}
 	for _, check := range checks {
 		findings, err := check(ctx, tx)
@@ -98,8 +100,10 @@ func checkOutboxWatermarks(ctx context.Context, tx *sql.Tx) ([]Finding, error) {
 }
 
 func checkInboxWatermarks(ctx context.Context, tx *sql.Tx) ([]Finding, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT p.peer_id,p.inbound_ack,COALESCE(MAX(i.sequence),0) FROM peer_sequences p
-		LEFT JOIN inbox i ON i.source_cluster=p.peer_id GROUP BY p.peer_id,p.inbound_ack`)
+	rows, err := tx.QueryContext(ctx, `SELECT p.peer_id,p.inbound_ack,
+		COALESCE((SELECT MAX(sequence) FROM inbox i WHERE i.source_cluster=p.peer_id),0),
+		COALESCE((SELECT MAX(sequence) FROM inbox_archive a WHERE a.source_cluster=p.peer_id),0)
+		FROM peer_sequences p`)
 	if err != nil {
 		return nil, fmt.Errorf("audit inbox watermarks: %w", err)
 	}
@@ -107,11 +111,13 @@ func checkInboxWatermarks(ctx context.Context, tx *sql.Tx) ([]Finding, error) {
 	var findings []Finding
 	for rows.Next() {
 		var source string
-		var ack, highest int64
-		if err := rows.Scan(&source, &ack, &highest); err != nil {
+		var ack, highest, archivedHigh int64
+		if err := rows.Scan(&source, &ack, &highest, &archivedHigh); err != nil {
 			return nil, err
 		}
-		if ack > highest && highest > 0 {
+		// After compaction the live inbox no longer holds the acknowledged
+		// prefix, so the high-water mark must be computed over both stores.
+		if highest > 0 && ack > highest && archivedHigh == 0 {
 			findings = append(findings, Finding{Code: "INBOX_ACK_AHEAD", Severity: SeverityError, Object: source, Detail: fmt.Sprintf("ack %d exceeds stored sequence %d", ack, highest)})
 		}
 		var unresolved int
@@ -121,8 +127,180 @@ func checkInboxWatermarks(ctx context.Context, tx *sql.Tx) ([]Finding, error) {
 		if unresolved > 0 {
 			findings = append(findings, Finding{Code: "INBOX_ACK_SKIPPED_PENDING", Severity: SeverityError, Object: source, Detail: fmt.Sprintf("%d pending rows are at or below ack %d", unresolved, ack)})
 		}
+		// Terminal live rows must never sit below the archived prefix: that
+		// would mean compaction crossed over evidence it did not retain.
+		var skipped int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM inbox WHERE source_cluster=? AND sequence<=? AND status IN ('applied','rejected')`,
+			source, archivedHigh).Scan(&skipped); err != nil {
+			return nil, err
+		}
+		if skipped > 0 {
+			findings = append(findings, Finding{Code: "INBOX_ARCHIVE_OVERLAP", Severity: SeverityError, Object: source, Detail: fmt.Sprintf("%d terminal inbox rows fall inside the archived prefix ending at %d", skipped, archivedHigh)})
+		}
 	}
 	return findings, rows.Err()
+}
+
+// checkInboxArchive verifies that the union of the archive and the live inbox
+// covers the acknowledged prefix of every source as one gap-free sequence with
+// no duplicate sequence numbers between the two stores.
+func checkInboxArchive(ctx context.Context, tx *sql.Tx) ([]Finding, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT peer_id,inbound_ack FROM peer_sequences ORDER BY peer_id`)
+	if err != nil {
+		return nil, fmt.Errorf("audit inbox archive sources: %w", err)
+	}
+	type source struct {
+		id  string
+		ack int64
+	}
+	var sources []source
+	for rows.Next() {
+		var value source
+		if err := rows.Scan(&value.id, &value.ack); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		sources = append(sources, value)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	var findings []Finding
+	for _, item := range sources {
+		evidence, err := tx.QueryContext(ctx, `
+			SELECT sequence, COUNT(*) FROM (
+				SELECT sequence FROM inbox_archive WHERE source_cluster=? AND sequence<=?
+				UNION ALL
+				SELECT sequence FROM inbox WHERE source_cluster=? AND sequence<=?
+			) GROUP BY sequence ORDER BY sequence`, item.id, item.ack, item.id, item.ack)
+		if err != nil {
+			return nil, fmt.Errorf("audit inbox archive evidence: %w", err)
+		}
+		var expected int64 = 1
+		for evidence.Next() {
+			var sequence int64
+			var copies int
+			if err := evidence.Scan(&sequence, &copies); err != nil {
+				evidence.Close()
+				return nil, err
+			}
+			if copies > 1 {
+				findings = append(findings, Finding{Code: "INBOX_ARCHIVE_DUPLICATE", Severity: SeverityError, Object: item.id, Detail: fmt.Sprintf("sequence %d has %d evidence rows across inbox and archive", sequence, copies)})
+			}
+			if sequence != expected {
+				findings = append(findings, Finding{Code: "INBOX_ARCHIVE_GAP", Severity: SeverityError, Object: item.id, Detail: fmt.Sprintf("evidence missing or out of order at sequence %d, expected %d (ack %d)", sequence, expected, item.ack)})
+			}
+			expected = sequence + 1
+		}
+		if err := evidence.Close(); err != nil {
+			return nil, err
+		}
+		if err := evidence.Err(); err != nil {
+			return nil, err
+		}
+		if expected-1 != item.ack {
+			findings = append(findings, Finding{Code: "INBOX_ARCHIVE_GAP", Severity: SeverityError, Object: item.id, Detail: fmt.Sprintf("evidence covers %d sequences but watermark is %d", expected-1, item.ack)})
+		}
+	}
+	return findings, nil
+}
+
+// checkInboxCompactions re-derives every recorded compaction window from the
+// archive rows and confirms the boundaries, row counts, unchanged watermark and
+// tree digest. Adjacent runs of one source must form one contiguous prefix.
+func checkInboxCompactions(ctx context.Context, tx *sql.Tx) ([]Finding, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT id,source_cluster,from_sequence,to_sequence,ack_before,ack_after,
+		rows_compacted,tree_digest FROM inbox_compactions ORDER BY source_cluster,id`)
+	if err != nil {
+		return nil, fmt.Errorf("audit compaction runs: %w", err)
+	}
+	type run struct {
+		id                                            int64
+		source                                        string
+		fromSeq, toSeq, ackBefore, ackAfter, rowCount int64
+		treeDigest                                    string
+	}
+	var runs []run
+	for rows.Next() {
+		var value run
+		if err := rows.Scan(&value.id, &value.source, &value.fromSeq, &value.toSeq, &value.ackBefore, &value.ackAfter,
+			&value.rowCount, &value.treeDigest); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		runs = append(runs, value)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	var findings []Finding
+	nextExpected := make(map[string]int64)
+	for _, value := range runs {
+		object := fmt.Sprintf("%s/compaction-%d", value.source, value.id)
+		if value.ackAfter != value.ackBefore {
+			findings = append(findings, Finding{Code: "COMPACTION_ACK_MOVED", Severity: SeverityError, Object: object, Detail: fmt.Sprintf("watermark changed from %d to %d during compaction", value.ackBefore, value.ackAfter)})
+		}
+		if value.toSeq > value.ackAfter {
+			findings = append(findings, Finding{Code: "COMPACTION_PAST_WATERMARK", Severity: SeverityError, Object: object, Detail: fmt.Sprintf("compaction ends at %d beyond ack %d", value.toSeq, value.ackAfter)})
+		}
+		if want := nextExpected[value.source]; value.fromSeq != want+1 {
+			findings = append(findings, Finding{Code: "COMPACTION_WINDOW_GAP", Severity: SeverityError, Object: object, Detail: fmt.Sprintf("run starts at %d but previous archived prefix ended at %d", value.fromSeq, want)})
+		}
+		archiveRows, err := tx.QueryContext(ctx, `SELECT sequence,record_id,digest,status FROM inbox_archive
+			WHERE source_cluster=? AND sequence BETWEEN ? AND ? ORDER BY sequence`, value.source, value.fromSeq, value.toSeq)
+		if err != nil {
+			return nil, fmt.Errorf("audit compaction archive rows: %w", err)
+		}
+		var archived []compactArchiveRow
+		for archiveRows.Next() {
+			var row compactArchiveRow
+			if err := archiveRows.Scan(&row.sequence, &row.recordID, &row.digest, &row.status); err != nil {
+				archiveRows.Close()
+				return nil, err
+			}
+			archived = append(archived, row)
+		}
+		if err := archiveRows.Close(); err != nil {
+			return nil, err
+		}
+		if err := archiveRows.Err(); err != nil {
+			return nil, err
+		}
+		if int64(len(archived)) != value.rowCount {
+			findings = append(findings, Finding{Code: "COMPACTION_ROW_COUNT", Severity: SeverityError, Object: object, Detail: fmt.Sprintf("run claims %d rows but archive window holds %d", value.rowCount, len(archived))})
+		}
+		digestRows := make([]compactArchiveRow, 0, len(archived))
+		for _, row := range archived {
+			if row.sequence != value.fromSeq+int64(len(digestRows)) {
+				findings = append(findings, Finding{Code: "COMPACTION_WINDOW_GAP", Severity: SeverityError, Object: object, Detail: fmt.Sprintf("archive window is not contiguous at sequence %d", row.sequence)})
+			}
+			digestRows = append(digestRows, row)
+		}
+		if calculated := compactRowTreeDigest(digestRows); calculated != value.treeDigest {
+			findings = append(findings, Finding{Code: "COMPACTION_TREE_DIGEST", Severity: SeverityError, Object: object, Detail: "stored tree digest does not match archived evidence"})
+		}
+		nextExpected[value.source] = value.toSeq
+	}
+	return findings, nil
+}
+
+type compactArchiveRow struct {
+	sequence                 int64
+	recordID, digest, status string
+}
+
+func compactRowTreeDigest(rows []compactArchiveRow) string {
+	hash := sha256.New()
+	for _, row := range rows {
+		fmt.Fprintf(hash, "%d|%s|%s|%s\n", row.sequence, row.recordID, row.digest, row.status)
+	}
+	return hex.EncodeToString(hash.Sum(nil))
 }
 
 func checkImportSources(ctx context.Context, tx *sql.Tx) ([]Finding, error) {

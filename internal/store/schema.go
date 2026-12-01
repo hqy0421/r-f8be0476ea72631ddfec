@@ -14,7 +14,11 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const currentSchemaVersion = 3
+const currentSchemaVersion = 4
+
+// CurrentSchemaVersionForTest exposes the schema version to the external test
+// package. Production code should read the version through Store.SchemaVersion.
+const CurrentSchemaVersionForTest = currentSchemaVersion
 
 type Store struct {
 	db        *sql.DB
@@ -132,6 +136,12 @@ func (s *Store) migrate(ctx context.Context) error {
 		if err := s.migrateV2ToV3(ctx); err != nil {
 			return err
 		}
+		version = 3
+	}
+	if version == 3 {
+		if err := s.migrateV3ToV4(ctx); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -241,6 +251,35 @@ var currentSchemaStatements = []string{
 		CHECK(status IN ('received','applied','rejected'))
 	)`,
 	`CREATE INDEX IF NOT EXISTS inbox_status_idx ON inbox(status, source_cluster, sequence)`,
+	`CREATE TABLE IF NOT EXISTS inbox_archive (
+		source_cluster TEXT NOT NULL,
+		sequence INTEGER NOT NULL,
+		record_id TEXT NOT NULL,
+		digest TEXT NOT NULL,
+		status TEXT NOT NULL,
+		received_at TEXT NOT NULL,
+		applied_at TEXT,
+		compacted_at TEXT NOT NULL,
+		PRIMARY KEY(source_cluster, sequence),
+		CHECK(sequence > 0),
+		CHECK(status IN ('applied','rejected'))
+	)`,
+	`CREATE TABLE IF NOT EXISTS inbox_compactions (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		source_cluster TEXT NOT NULL,
+		from_sequence INTEGER NOT NULL,
+		to_sequence INTEGER NOT NULL,
+		ack_before INTEGER NOT NULL,
+		ack_after INTEGER NOT NULL,
+		rows_compacted INTEGER NOT NULL,
+		tree_digest TEXT NOT NULL,
+		created_at TEXT NOT NULL,
+		CHECK(from_sequence > 0),
+		CHECK(to_sequence >= from_sequence),
+		CHECK(rows_compacted > 0),
+		CHECK(ack_after = ack_before)
+	)`,
+	`CREATE INDEX IF NOT EXISTS inbox_compactions_source_idx ON inbox_compactions(source_cluster, id)`,
 	`CREATE TABLE IF NOT EXISTS remote_exports (
 		source_cluster TEXT NOT NULL,
 		service_uid TEXT NOT NULL,

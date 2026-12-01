@@ -193,6 +193,57 @@ func (s *Store) migrateLegacyV1(ctx context.Context) error {
 	return nil
 }
 
+func (s *Store) migrateV3ToV4(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin v4 migration: %w", err)
+	}
+	defer tx.Rollback()
+	statements := []string{
+		`CREATE TABLE IF NOT EXISTS inbox_archive (
+			source_cluster TEXT NOT NULL,
+			sequence INTEGER NOT NULL,
+			record_id TEXT NOT NULL,
+			digest TEXT NOT NULL,
+			status TEXT NOT NULL,
+			received_at TEXT NOT NULL,
+			applied_at TEXT,
+			compacted_at TEXT NOT NULL,
+			PRIMARY KEY(source_cluster, sequence),
+			CHECK(sequence > 0),
+			CHECK(status IN ('applied','rejected'))
+		)`,
+		`CREATE TABLE IF NOT EXISTS inbox_compactions (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			source_cluster TEXT NOT NULL,
+			from_sequence INTEGER NOT NULL,
+			to_sequence INTEGER NOT NULL,
+			ack_before INTEGER NOT NULL,
+			ack_after INTEGER NOT NULL,
+			rows_compacted INTEGER NOT NULL,
+			tree_digest TEXT NOT NULL,
+			created_at TEXT NOT NULL,
+			CHECK(from_sequence > 0),
+			CHECK(to_sequence >= from_sequence),
+			CHECK(rows_compacted > 0),
+			CHECK(ack_after = ack_before)
+		)`,
+		`CREATE INDEX IF NOT EXISTS inbox_compactions_source_idx ON inbox_compactions(source_cluster, id)`,
+	}
+	for _, statement := range statements {
+		if _, err := tx.ExecContext(ctx, statement); err != nil {
+			return fmt.Errorf("upgrade v4 schema: %w", err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `PRAGMA user_version=4`); err != nil {
+		return fmt.Errorf("set schema version 4: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit v4 migration: %w", err)
+	}
+	return nil
+}
+
 func (s *Store) migrateV2ToV3(ctx context.Context) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {

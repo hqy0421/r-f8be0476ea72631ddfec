@@ -77,6 +77,9 @@ func (a *App) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/exchange/receive", a.receive)
 	mux.HandleFunc("POST /v1/exchange/sync/{peer}", a.sync)
 	mux.HandleFunc("POST /v1/reconcile", a.runReconcile)
+	mux.HandleFunc("POST /v1/inbox/compact", a.compactAllInboxes)
+	mux.HandleFunc("POST /v1/inbox/compact/{source}", a.compactInbox)
+	mux.HandleFunc("GET /v1/inbox/compactions/{source}", a.listCompactions)
 	mux.HandleFunc("GET /v1/imports", a.listImports)
 	mux.HandleFunc("GET /v1/imports/{namespace}/{name}", a.getImport)
 	mux.HandleFunc("POST /v1/imports/{namespace}/{name}/probe", a.probeImport)
@@ -260,6 +263,30 @@ func (a *App) runReconcile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, value)
+}
+func (a *App) compactInbox(w http.ResponseWriter, r *http.Request) {
+	result, err := a.Store.CompactInbox(r.Context(), r.PathValue("source"), int64(intQuery(r, "retain", 0)))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+func (a *App) compactAllInboxes(w http.ResponseWriter, r *http.Request) {
+	results, err := a.Store.CompactAllInboxes(r.Context(), int64(intQuery(r, "retain", 0)))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"compactions": results})
+}
+func (a *App) listCompactions(w http.ResponseWriter, r *http.Request) {
+	runs, err := a.Store.CompactionRuns(r.Context(), r.PathValue("source"))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"compactions": runs})
 }
 func (a *App) listImports(w http.ResponseWriter, r *http.Request) {
 	value, err := a.Projection.List(r.Context())

@@ -273,6 +273,33 @@ type ReceiveResult struct {
 	Error         string `json:"error,omitempty"`
 }
 
+// CompactionRun is one immutable compaction record for a single source. It is
+// written in the same transaction as the inbox deletions it describes.
+type CompactionRun struct {
+	ID            int64     `json:"id"`
+	SourceCluster string    `json:"source_cluster"`
+	FromSequence  int64     `json:"from_sequence"`
+	ToSequence    int64     `json:"to_sequence"`
+	AckBefore     int64     `json:"ack_before"`
+	AckAfter      int64     `json:"ack_after"`
+	RowsCompacted int64     `json:"rows_compacted"`
+	TreeDigest    string    `json:"tree_digest"`
+	CreatedAt     time.Time `json:"created_at"`
+}
+
+// CompactionResult reports what one safe compaction did. A zero-run compaction
+// still returns the current watermark so callers can verify nothing moved.
+type CompactionResult struct {
+	SourceCluster  string         `json:"source_cluster"`
+	AckBefore      int64          `json:"ack_before"`
+	AckAfter       int64          `json:"ack_after"`
+	CutoffSequence int64          `json:"cutoff_sequence"`
+	RowsDeleted    int64          `json:"rows_deleted"`
+	ArchiveTotal   int64          `json:"archive_total"`
+	Ran            bool           `json:"ran"`
+	Run            *CompactionRun `json:"run,omitempty"`
+}
+
 type SourceExport struct {
 	Record           ExportRecord `json:"record"`
 	ReceivedSequence int64        `json:"received_sequence"`
@@ -360,6 +387,8 @@ type StateSummary struct {
 	Peers            int            `json:"peers"`
 	PendingOutbox    map[string]int `json:"pending_outbox"`
 	PendingInbox     int            `json:"pending_inbox"`
+	InboxRows        int            `json:"inbox_rows"`
+	InboxArchiveRows int            `json:"inbox_archive_rows"`
 	Imports          int            `json:"imports"`
 	HealthyEndpoints int            `json:"healthy_endpoints"`
 	GeneratedAt      time.Time      `json:"generated_at"`
